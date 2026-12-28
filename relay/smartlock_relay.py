@@ -1,17 +1,19 @@
+import base64
 import hashlib
 import hmac
 import io
+import json
 import os
 import secrets
 import sqlite3
 import threading
 import time
-import json
 from collections import deque
 from datetime import datetime, timezone
 from functools import wraps
 
 from flask import Flask, Response, g, jsonify, render_template_string, request
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 try:
@@ -22,6 +24,8 @@ except ImportError:
 
 app = Flask(__name__)
 app.secret_key = os.environ["SMARTLOCK_SECRET_KEY"]
+# Trust exactly 1 reverse proxy hop (local Nginx) for real client IP & scheme
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 
 DEVICE_TOKEN  = os.environ["SMARTLOCK_DEVICE_TOKEN"]
 APP_NAME      = os.environ.get("SMARTLOCK_APP_NAME", "SmartLock_MB")
@@ -34,16 +38,23 @@ DEVICE_ONLINE_TIMEOUT_S  = 15.0
 UNLOCK_EXPIRY_S          = 10.0
 GLOBAL_UNLOCK_COOLDOWN_S = 5.0       # Matches 0.5s pulse + ~4.5s magnetic auto-relock
 SESSION_TTL_S            = 30 * 86400
-LAN_NONCE_TTL_S          = 45.0
+LAN_NONCE_TTL_S          = 5.0
 LAN_LEASE_TTL_S          = 300.0
 REMOTE_TOKEN_TTL_S       = 86400.0   # 24 hours
 
 # Concurrency & Flood Limits
-MAX_STREAM_VIEWERS       = int(os.environ.get("SMARTLOCK_MAX_VIEWERS", "3"))
-GLOBAL_UNLOCKS_PER_MIN   = int(os.environ.get("SMARTLOCK_GLOBAL_UNLOCKS_PER_MIN", "5"))
-FAMILY_UNLOCKS_PER_MIN   = 3
-STANDARD_UNLOCKS_PER_MIN = 2
-RATE_WINDOW_S            = 60.0
+MAX_STREAM_VIEWERS        = int(os.environ.get("SMARTLOCK_MAX_VIEWERS", "3"))
+GLOBAL_UNLOCKS_PER_MIN    = int(os.environ.get("SMARTLOCK_GLOBAL_UNLOCKS_PER_MIN", "5"))
+FAMILY_UNLOCKS_PER_MIN    = 3
+STANDARD_UNLOCKS_PER_MIN  = 2
+RATE_WINDOW_S             = 60.0
+
+# Authentication Brute-Force Limits (5-minute sliding window)
+AUTH_RATE_WINDOW_S        = 300.0
+LOGIN_MAX_FAILS_IP        = 10
+LOGIN_MAX_FAILS_USER      = 5
+GUEST_REDEEM_MAX_FAILS_IP = 5
+MAX_TRACKED_AUTH_KEYS     = 10000
 
 # Priority Tiers
 PRIORITY_ADMIN    = 100
@@ -51,6 +62,11 @@ PRIORITY_FAMILY   = 70
 PRIORITY_STANDARD = 40
 PRIORITY_GUEST    = 10
 PRIORITY_DEMO     = 0
+
+BASE32_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+
+# Precomputed dummy hash using Werkzeug's exact cost parameters to equalize login timing
+DUMMY_PASSWORD_HASH = generate_password_hash("houndgate-dummy-timing-equalizer")
 
 state_lock = threading.Lock()
 frame_cond = threading.Condition(state_lock)
@@ -60,6 +76,8 @@ state = {
     "seq": 0,
     "last_frame_ts": 0.0,
     "last_device_ts": 0.0,
+    "last_unlock_dispatch_ts": 0.0,
+    "lockdown": False,
     "last_rssi": 0,
     "esp_local_ip": os.environ.get("SMARTLOCK_ESP_LOCAL_IP", ""),
     "last_viewer_ts": 0.0,
@@ -76,6 +94,7 @@ state = {
 active_viewers: dict[str, dict] = {}
 global_unlock_hits: deque[float] = deque()
 actor_unlock_hits: dict[str, deque[float]] = {}
+auth_fail_hits: dict[str, deque[float]] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -98,8 +117,74 @@ def check_secret(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
+def client_ip() -> str:
+    return (request.remote_addr or "unknown").strip()
+
+
+def generate_guest_code() -> str:
+    """Generate a 128-bit CSPRNG guest pass formatted in unambiguous Base32."""
+    raw = base64.b32encode(secrets.token_bytes(16)).decode("ascii").rstrip("=")  # 26 chars (A-Z, 2-7)
+    chunks = [raw[i:i + 4] for i in range(0, len(raw), 4)]
+    return "SL-" + "-".join(chunks)
+
+
 def normalize_pass_code(code: str) -> str:
-    return code.strip().upper().replace(" ", "")
+    """Normalize guest pass input to the canonical 26-char Base32 payload."""
+    s = "".join(ch for ch in (code or "").strip().upper() if ch not in ("-", " ", "\t", "\r", "\n"))
+    if len(s) == 28 and s.startswith("SL"):
+        s = s[2:]
+    return s
+
+
+def hash_guest_code(code: str) -> str:
+    """Keyed HMAC-SHA256 using runtime server secret (pepper not stored in SQLite)."""
+    normalized = normalize_pass_code(code)
+    return hmac.new(
+        app.secret_key.encode("utf-8"),
+        b"houndgate:guest_pass:v2:" + normalized.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def auth_retry_after(checks: list[tuple[str, int]]) -> int:
+    """Return Retry-After seconds (>0) if any auth failure bucket is exceeded, else 0."""
+    now = time.monotonic()
+    cutoff = now - AUTH_RATE_WINDOW_S
+    max_retry = 0
+    with state_lock:
+        for key, limit in checks:
+            dq = auth_fail_hits.get(key)
+            if not dq:
+                continue
+            prune_deque(dq, cutoff)
+            if not dq:
+                auth_fail_hits.pop(key, None)
+                continue
+            if len(dq) >= limit:
+                retry = max(1, int(AUTH_RATE_WINDOW_S - (now - dq[0])) + 1)
+                if retry > max_retry:
+                    max_retry = retry
+    return max_retry
+
+
+def record_auth_failure(keys: list[str]) -> None:
+    now = time.monotonic()
+    cutoff = now - AUTH_RATE_WINDOW_S
+    with state_lock:
+        if len(auth_fail_hits) >= MAX_TRACKED_AUTH_KEYS:
+            for k in list(auth_fail_hits.keys()):
+                prune_deque(auth_fail_hits[k], cutoff)
+                if not auth_fail_hits[k]:
+                    auth_fail_hits.pop(k, None)
+        for key in keys:
+            dq = auth_fail_hits.setdefault(key, deque())
+            prune_deque(dq, cutoff)
+            dq.append(now)
+
+
+def clear_auth_failure(key: str) -> None:
+    with state_lock:
+        auth_fail_hits.pop(key, None)
 
 
 def open_db() -> sqlite3.Connection:
@@ -166,7 +251,6 @@ def init_db():
                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
                 label        TEXT NOT NULL,
                 code_hash    TEXT UNIQUE NOT NULL,
-                code_hint    TEXT NOT NULL,
                 valid_from   REAL NOT NULL,
                 valid_until  REAL NOT NULL,
                 can_unlock   INTEGER NOT NULL DEFAULT 1,
@@ -215,7 +299,17 @@ def init_db():
             conn.execute("UPDATE users SET priority = ? WHERE role = 'demo'", (PRIORITY_DEMO,))
             conn.execute("UPDATE users SET priority = ? WHERE role = 'user' AND remote_allowed = 1", (PRIORITY_FAMILY,))
 
+        # Idempotent migration: remove legacy plaintext code_hint & low-entropy guest passes
+        guest_cols = {r["name"] for r in conn.execute("PRAGMA table_info(guest_passes)").fetchall()}
+        if "code_hint" in guest_cols:
+            conn.execute("DELETE FROM guest_sessions")
+            conn.execute("DELETE FROM guest_passes")
+            conn.execute("ALTER TABLE guest_passes DROP COLUMN code_hint")
+
         conn.execute("INSERT OR IGNORE INTO system_settings (key, value) VALUES ('lockdown', '0')")
+
+        ld_row = conn.execute("SELECT value FROM system_settings WHERE key = 'lockdown'").fetchone()
+        state["lockdown"] = bool(ld_row and ld_row["value"] == "1")
 
         # Seed Admin account if not present
         admin_user  = os.environ.get("SMARTLOCK_ADMIN_USER", "").strip().lower()
@@ -277,6 +371,25 @@ def add_log(db: sqlite3.Connection, user_id: int | None, username: str,
         (user_id, username, action, method, result, detail, ts, iso_utc(ts)),
     )
     db.commit()
+
+
+def pseudonymize_and_delete_user(db: sqlite3.Connection, user_id: int, detail: str) -> str:
+    """Delete user PII/credentials while preserving pseudonymized physical-access audit logs."""
+    pseudo = f"deleted_user_{user_id}"
+    ts = now_ts()
+    db.execute(
+        "UPDATE access_logs SET user_id = NULL, username = ? WHERE user_id = ?",
+        (pseudo, user_id),
+    )
+    db.execute(
+        """INSERT INTO access_logs (user_id, username, action, method, result, detail, timestamp, created_iso)
+           VALUES (NULL, ?, 'ACCOUNT_DELETED', 'ACCOUNT', 'DELETED', ?, ?, ?)""",
+        (pseudo, detail, ts, iso_utc(ts)),
+    )
+    # Foreign-key ON DELETE CASCADE removes sessions, lan_nonces, and daily_tokens automatically
+    db.execute("DELETE FROM users WHERE id = ?", (user_id,))
+    db.commit()
+    return pseudo
 
 
 def extract_bearer_token() -> str:
@@ -493,8 +606,10 @@ def pop_device_headers():
     return {
         "X-Stream": "1" if stream_on else "0",
         "X-Unlock": "1" if unlock_now else "0",
+        "X-Lockdown": "1" if state["lockdown"] else "0",
         "Cache-Control": "no-store",
     }
+
 
 
 # ---------------------------------------------------------------------------
@@ -542,14 +657,35 @@ def api_login():
     if not identifier or not password:
         return jsonify(ok=False, error="Username/email and password required"), 400
 
+    ip = client_ip()
+    ip_key = f"login:ip:{ip}"
+    id_key = f"login:id:{identifier}"
+    retry_after = auth_retry_after([(ip_key, LOGIN_MAX_FAILS_IP), (id_key, LOGIN_MAX_FAILS_USER)])
+    if retry_after > 0:
+        resp = jsonify(
+            ok=False,
+            error=f"Too many failed login attempts. Try again in {retry_after}s.",
+            code="AUTH_RATE_LIMITED",
+            retry_after_s=retry_after,
+        )
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp, 429
+
     db = get_db()
     user = db.execute(
         "SELECT * FROM users WHERE username = ? OR email = ?",
         (identifier, identifier),
     ).fetchone()
 
-    if not user or not check_password_hash(user["password_hash"], password):
+    # Always run password KDF against either real or dummy hash to eliminate timing leaks
+    target_hash = user["password_hash"] if user else DUMMY_PASSWORD_HASH
+    pw_ok = check_password_hash(target_hash, password)
+
+    if not user or not pw_ok:
+        record_auth_failure([ip_key, id_key])
         return jsonify(ok=False, error="Invalid credentials"), 401
+
+    clear_auth_failure(id_key)
 
     raw_token = secrets.token_urlsafe(32)
     t = now_ts()
@@ -647,10 +783,13 @@ def api_delete_self():
     if not full_user or not check_password_hash(full_user["password_hash"], password):
         return jsonify(ok=False, error="Invalid password"), 403
 
-    db.execute("DELETE FROM access_logs WHERE user_id = ?", (a["id"],))
-    db.execute("DELETE FROM users WHERE id = ?", (a["id"],))
-    db.commit()
-    return jsonify(ok=True, message="Account and associated personal data permanently deleted")
+    pseudonymize_and_delete_user(db, a["id"], "Self-service account deletion; audit history pseudonymized")
+    return jsonify(
+        ok=True,
+        message="Account and personal credentials deleted; pseudonymized access logs retained for security.",
+    )
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -659,17 +798,32 @@ def api_delete_self():
 
 @app.route("/api/guest/redeem", methods=["POST"])
 def api_guest_redeem():
+    ip_key = f"guest:ip:{client_ip()}"
+    retry_after = auth_retry_after([(ip_key, GUEST_REDEEM_MAX_FAILS_IP)])
+    if retry_after > 0:
+        resp = jsonify(
+            ok=False,
+            error=f"Too many failed guest pass attempts. Try again in {retry_after}s.",
+            code="AUTH_RATE_LIMITED",
+            retry_after_s=retry_after,
+        )
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp, 429
+
     data = request.get_json(silent=True) or {}
-    code = normalize_pass_code(str(data.get("pass_code", "")))
-    if len(code) < 6:
+    normalized = normalize_pass_code(str(data.get("pass_code", "")))
+    if len(normalized) != 26 or any(ch not in BASE32_ALPHABET for ch in normalized):
+        record_auth_failure([ip_key])
         return jsonify(ok=False, error="Enter a valid Guest Pass code"), 400
 
     db = get_db()
     if is_lockdown_enabled(db):
         return jsonify(ok=False, error="System is currently in admin lockdown", code="SYSTEM_LOCKDOWN"), 503
 
-    gp = db.execute("SELECT * FROM guest_passes WHERE code_hash = ?", (sha256_hex(code),)).fetchone()
-    if not gp:
+    expected_hash = hash_guest_code(normalized)
+    gp = db.execute("SELECT * FROM guest_passes WHERE code_hash = ?", (expected_hash,)).fetchone()
+    if not gp or not check_secret(gp["code_hash"], expected_hash):
+        record_auth_failure([ip_key])
         return jsonify(ok=False, error="Invalid Guest Pass code"), 401
     if gp["revoked"]:
         return jsonify(ok=False, error="This Guest Pass has been revoked", code="PASS_REVOKED"), 403
@@ -723,7 +877,8 @@ def api_lan_challenge():
     nonce = secrets.token_hex(16)
     t = now_ts()
     db = get_db()
-    db.execute("DELETE FROM lan_nonces WHERE expires_at <= ?", (t,))
+    # Expire old nonces and allow only one live challenge per user at a time
+    db.execute("DELETE FROM lan_nonces WHERE expires_at <= ? OR user_id = ?", (t, g.actor["id"]))
     db.execute(
         "INSERT INTO lan_nonces (nonce, user_id, expires_at) VALUES (?, ?, ?)",
         (nonce, g.actor["id"], t + LAN_NONCE_TTL_S),
@@ -748,10 +903,12 @@ def api_lan_verify():
     t = now_ts()
     db = get_db()
     row = db.execute(
-        "SELECT nonce FROM lan_nonces WHERE nonce = ? AND user_id = ? AND expires_at > ?",
+        "SELECT nonce, expires_at FROM lan_nonces WHERE nonce = ? AND user_id = ? AND expires_at > ?",
         (nonce, g.actor["id"], t),
     ).fetchone()
     if not row:
+        db.execute("DELETE FROM lan_nonces WHERE nonce = ? AND expires_at <= ?", (nonce, t))
+        db.commit()
         return jsonify(ok=False, error="LAN challenge expired or invalid"), 403
 
     db.execute("DELETE FROM lan_nonces WHERE nonce = ?", (nonce,))
@@ -760,14 +917,19 @@ def api_lan_verify():
         db.commit()
         return jsonify(ok=False, error="Invalid LAN proof signature"), 403
 
+    elapsed_ms = max(0, int((t - (float(row["expires_at"]) - LAN_NONCE_TTL_S)) * 1000))
     lease_until = t + LAN_LEASE_TTL_S
     db.execute(
         "UPDATE sessions SET lan_verified_until = ? WHERE token_hash = ?",
         (lease_until, g.actor["token_hash"]),
     )
     db.commit()
-    return jsonify(ok=True, lan_verified_until=lease_until, valid_for_s=int(LAN_LEASE_TTL_S))
-
+    return jsonify(
+        ok=True,
+        lan_verified_until=lease_until,
+        valid_for_s=int(LAN_LEASE_TTL_S),
+        elapsed_ms=elapsed_ms,
+    )
 
 # ---------------------------------------------------------------------------
 # Automatic 24-Hour Remote Token Endpoints (Handled Silently by App)
@@ -1148,7 +1310,6 @@ def api_stream():
             with state_lock:
                 active_viewers.pop(viewer_id, None)
 
-
     return Response(
         gen(),
         mimetype="multipart/x-mixed-replace; boundary=frame",
@@ -1169,21 +1330,21 @@ def api_logs():
                ORDER BY timestamp DESC LIMIT ?""",
             (limit,),
         ).fetchall()
-    elif a["role"] == "guest":
-        # Guests only see their own session's activity, never family unlock history
+    elif a["role"] == "admin":
         rows = db.execute(
-            """SELECT id, username, action, method, result, detail, timestamp, created_iso
-               FROM access_logs WHERE username = ? AND action = 'UNLOCK'
-               ORDER BY timestamp DESC LIMIT ?""",
-            (a["username"], limit),
+        """SELECT id, username, action, method, result, detail, timestamp, created_iso
+           FROM access_logs WHERE action IN ('UNLOCK', 'ACCOUNT_DELETED') AND method != 'DEMO'
+           ORDER BY timestamp DESC LIMIT ?""",
+        (limit,),
         ).fetchall()
     else:
         rows = db.execute(
-            """SELECT id, username, action, method, result, detail, timestamp, created_iso
-               FROM access_logs WHERE action = 'UNLOCK' AND method != 'DEMO'
-               ORDER BY timestamp DESC LIMIT ?""",
-            (limit,),
+        """SELECT id, username, action, method, result, detail, timestamp, created_iso
+           FROM access_logs WHERE action = 'UNLOCK' AND method != 'DEMO'
+           ORDER BY timestamp DESC LIMIT ?""",
+        (limit,),
         ).fetchall()
+
 
     return jsonify(ok=True, logs=[dict(r) for r in rows])
 
@@ -1282,8 +1443,7 @@ def api_admin_delete_user(uid: int):
         return jsonify(ok=False, error="User not found"), 404
     if target["role"] == "admin":
         return jsonify(ok=False, error="Cannot delete an admin account"), 400
-    db.execute("DELETE FROM users WHERE id = ?", (uid,))
-    db.commit()
+    pseudonymize_and_delete_user(db, uid, f"Deleted by admin {g.actor['username']}; audit history pseudonymized")
     return jsonify(ok=True, deleted_id=uid)
 
 
@@ -1305,17 +1465,16 @@ def api_admin_create_guest_pass():
     valid_from = t + (starts_in_min * 60.0)
     valid_until = valid_from + (duration_min * 60.0)
 
-    raw_hex = secrets.token_hex(4).upper()
-    pass_code = f"SL-{raw_hex[:4]}-{raw_hex[4:]}"
-    code_hint = f"SL-****-{raw_hex[4:]}"
+    pass_code = generate_guest_code()
+    code_hash = hash_guest_code(pass_code)
 
     db = get_db()
     cur = db.execute(
         """INSERT INTO guest_passes
-           (label, code_hash, code_hint, valid_from, valid_until,
+           (label, code_hash, valid_from, valid_until,
             can_unlock, can_stream, max_unlocks, unlocks_used, revoked, created_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)""",
-        (label, sha256_hex(pass_code), code_hint, valid_from, valid_until,
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)""",
+        (label, code_hash, valid_from, valid_until,
          can_unlock, can_stream, max_unlocks, g.actor["username"], t),
     )
     db.commit()
@@ -1339,7 +1498,12 @@ def api_admin_create_guest_pass():
 def api_admin_list_guest_passes():
     db = get_db()
     t = now_ts()
-    rows = db.execute("SELECT * FROM guest_passes ORDER BY created_at DESC LIMIT 50").fetchall()
+    rows = db.execute(
+        """SELECT id, label, valid_from, valid_until, can_unlock, can_stream,
+                  max_unlocks, unlocks_used, revoked
+           FROM guest_passes
+           ORDER BY created_at DESC LIMIT 50"""
+    ).fetchall()
     out = []
     for r in rows:
         if r["revoked"]:
@@ -1353,7 +1517,6 @@ def api_admin_list_guest_passes():
         out.append({
             "id": r["id"],
             "label": r["label"],
-            "code_hint": r["code_hint"],
             "status": st,
             "valid_from_iso": iso_utc(r["valid_from"]),
             "valid_until_iso": iso_utc(r["valid_until"]),
@@ -1389,8 +1552,9 @@ def api_admin_lockdown():
             ("1" if enabled else "0",),
         )
         db.commit()
-        if enabled:
-            with frame_cond:
+        with frame_cond:
+            state["lockdown"] = enabled
+            if enabled:
                 for vid, v in list(active_viewers.items()):
                     if v["priority"] < PRIORITY_ADMIN:
                         v["evicted"] = True
@@ -1439,6 +1603,53 @@ def device_frame():
     return ("OK", 200, hdrs)
 
 
+LOCAL_DEVICE_EVENT_MAP = {
+    "local_pin_unlock": ("UNLOCK", "UNLOCKED", "Local LAN PIN unlock"),
+    "local_pin_failed": ("UNLOCK", "DENIED", "Invalid local LAN PIN attempt"),
+    "local_pin_lockout": ("UNLOCK", "RATE_LIMITED", "Local LAN PIN lockout active"),
+    "local_pin_blocked_lockdown": ("UNLOCK", "DENIED", "Local LAN PIN blocked by admin lockdown"),
+}
+
+
+@app.route("/api/device/events", methods=["POST"])
+def device_events():
+    if not device_auth_ok():
+        return ("Unauthorized", 401)
+    data = request.get_json(silent=True) or {}
+    events = data.get("events")
+    if not isinstance(events, list):
+        return jsonify(ok=False, error="events list required"), 400
+
+    db = get_db()
+    now = now_ts()
+    accepted = 0
+    for ev in events[:32]:
+        if not isinstance(ev, dict):
+            continue
+        ev_type = str(ev.get("event", "")).strip()
+        spec = LOCAL_DEVICE_EVENT_MAP.get(ev_type)
+        if not spec:
+            continue
+        action, result, base_detail = spec
+        ip_str = str(ev.get("ip", "")).strip()[:45]
+        try:
+            age_s = max(0.0, min(7 * 86400.0, float(ev.get("age_s", 0))))
+        except (TypeError, ValueError):
+            age_s = 0.0
+        ev_ts = now - age_s
+        detail = f"{base_detail} (LAN {ip_str})" if ip_str else base_detail
+        db.execute(
+            """INSERT INTO access_logs (user_id, username, action, method, result, detail, timestamp, created_iso)
+               VALUES (NULL, 'local:lan_pin', ?, 'LOCAL_PIN', ?, ?, ?, ?)""",
+            (action, result, detail, ev_ts, iso_utc(ev_ts)),
+        )
+        accepted += 1
+
+    if accepted:
+        db.commit()
+    return jsonify(ok=True, accepted=accepted)
+
+
 # ---------------------------------------------------------------------------
 # Google Play Store Compliance Pages (/privacy & /delete-account)
 # ---------------------------------------------------------------------------
@@ -1461,7 +1672,7 @@ h1,h2{color:#38bdf8}a{color:#38bdf8}</style></head><body>
 <h2>2. How Data Is Used &amp; Protected</h2>
 <p>All communication between the app, server, and hardware is encrypted in transit using HTTPS/TLS. We do not sell, rent, or share user data with third-party advertisers or analytics networks.</p>
 <h2>3. Data Retention &amp; Account Deletion</h2>
-<p>You may permanently delete your account, active sessions, remote tokens, and associated unlock log entries at any time inside the app (Account &rarr; Delete Account) or via our web form at <a href="/delete-account">/delete-account</a>.</p>
+<p>You may permanently delete your account, credentials, active sessions, and remote tokens at any time inside the app (Account &rarr; Delete Account) or via our web form at <a href="/delete-account">/delete-account</a>. For physical security and non-repudiation, historical door-access logs are pseudonymized (e.g., <code>deleted_user_&lt;id&gt;</code>) rather than erased.</p>
 <h2>4. Contact</h2>
 <p>Questions or privacy requests: <a href="mailto:{{ contact_email }}">{{ contact_email }}</a></p>
 </body></html>"""
@@ -1477,7 +1688,7 @@ button{border:none;background:#ef4444;color:#fff;font-weight:700;cursor:pointer}
 .msg{margin-top:12px;font-size:.92rem}.ok{color:#4ade80}.err{color:#f87171}</style></head><body>
 <div class="card">
   <h2 style="margin-top:0">Delete {{ app_name }} Account</h2>
-  <p style="font-size:.9rem;color:#94a3b8">Submitting this form permanently deletes your account, active sessions, 24-hour remote tokens, and personal unlock log entries.</p>
+  <p style="font-size:.9rem;color:#94a3b8">Submitting this form permanently deletes your account, credentials, active sessions, and 24-hour remote tokens. Historical door-access audit logs are pseudonymized and retained for physical security.</p>
   <form method="post">
     <input name="identifier" placeholder="Username or Email" required>
     <input name="password" type="password" placeholder="Account Password" required>
@@ -1490,6 +1701,7 @@ APP_VERSION_PATH = os.environ.get(
     "SMARTLOCK_APP_VERSION_PATH",
     "/opt/smartlock_relay/app_version.json",
 )
+
 
 @app.route("/api/app-version", methods=["GET"])
 def api_app_version():
@@ -1515,21 +1727,38 @@ def privacy_page():
 @app.route("/delete-account", methods=["GET", "POST"])
 def delete_account_page():
     msg, cls = "", ""
+    status_code = 200
     if request.method == "POST":
         identifier = request.form.get("identifier", "").strip().lower()
         password = request.form.get("password", "")
+        ip_key = f"login:ip:{client_ip()}"
+        id_key = f"login:id:{identifier}"
+        retry_after = auth_retry_after([(ip_key, LOGIN_MAX_FAILS_IP), (id_key, LOGIN_MAX_FAILS_USER)])
+        if retry_after > 0:
+            msg, cls = f"Too many failed attempts. Try again in {retry_after}s.", "err"
+            resp = Response(
+                render_template_string(DELETE_HTML, app_name=APP_NAME, msg=msg, cls=cls),
+                status=429,
+                headers={"Retry-After": str(retry_after)},
+            )
+            return resp
+
         db = get_db()
         user = db.execute(
             "SELECT id, role, password_hash FROM users WHERE username = ? OR email = ?",
             (identifier, identifier),
         ).fetchone()
-        if not user or not check_password_hash(user["password_hash"], password):
-            msg, cls = "Invalid username/email or password.", "err"
+        target_hash = user["password_hash"] if user else DUMMY_PASSWORD_HASH
+        pw_ok = check_password_hash(target_hash, password)
+
+        if not user or not pw_ok:
+            record_auth_failure([ip_key, id_key])
+            msg, cls, status_code = "Invalid username/email or password.", "err", 401
         elif user["role"] == "admin":
-            msg, cls = "Primary admin account cannot be deleted from this public form.", "err"
+            msg, cls, status_code = "Primary admin account cannot be deleted from this public form.", "err", 400
         else:
-            db.execute("DELETE FROM access_logs WHERE user_id = ?", (user["id"],))
-            db.execute("DELETE FROM users WHERE id = ?", (user["id"],))
-            db.commit()
-            msg, cls = "Your account and all associated personal data have been permanently deleted.", "ok"
-    return render_template_string(DELETE_HTML, app_name=APP_NAME, msg=msg, cls=cls)
+            clear_auth_failure(id_key)
+            pseudonymize_and_delete_user(db, user["id"], "Web self-service account deletion; audit history pseudonymized")
+            msg, cls = "Your account and credentials have been deleted. Pseudonymized door-access logs are retained for security.", "ok"
+
+    return render_template_string(DELETE_HTML, app_name=APP_NAME, msg=msg, cls=cls), status_code

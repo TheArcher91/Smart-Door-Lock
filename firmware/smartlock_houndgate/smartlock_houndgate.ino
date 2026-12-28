@@ -3,8 +3,10 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <WebServer.h>
+#include <Preferences.h>
 #include <time.h>
 #include <ctype.h>
+#include <string.h>
 #include "psa/crypto.h"
 #include "secrets.h"
 #include <sys/time.h>
@@ -16,9 +18,25 @@ const unsigned long POLL_MS     = 1500; // Idle cloud heartbeat interval
 const time_t MIN_VALID_EPOCH    = 1700000000;
 unsigned long lastProofMs = 0;
 
+// Local LAN PIN Hardening Guardrails
+const uint8_t PIN_MAX_FREE_FAILS          = 3;
+const uint8_t PIN_FAIL_CAP                = 10;
+const unsigned long PIN_BASE_BACKOFF_MS   = 15000UL;   // 15s -> 60s -> 240s -> 900s cap
+const unsigned long PIN_MAX_BACKOFF_MS    = 900000UL;  // 15 minutes
+const unsigned long LOCKOUT_LOG_MIN_MS    = 10000UL;   // Throttle lockout audit spam
+const unsigned long EVENT_FLUSH_RETRY_MS  = 5000UL;
+const size_t AUDIT_QUEUE_CAP              = 24;
+
+struct LocalAuditEvent {
+  const char* eventType;
+  char clientIp[16];
+  unsigned long eventMs;
+};
+
 WebServer localServer(80);
 WiFiClientSecure cloudClient;
 HTTPClient cloudHttp;
+Preferences prefs;
 
 bool cameraReady = false;
 bool pulseActive = false;
@@ -27,22 +45,43 @@ unsigned long pulseStartMs    = 0;
 unsigned long cooldownStartMs = 0;
 
 bool cloudStreamActive = false;
+bool cloudLockdown     = false;
 unsigned long lastPollMs      = 0;
 unsigned long lastWifiCheckMs = 0;
 unsigned long lastNtpRetryMs  = 0;
 int consecutiveCloudFails = 0;
 
-const char* COLLECT_HEADERS[] = {"X-Stream", "X-Unlock"};
+// Local PIN brute-force lockout state
+uint8_t pinFailCount = 0;
+bool pinLockoutActive = false;
+unsigned long pinLockoutStartMs    = 0;
+unsigned long pinLockoutDurationMs = 0;
+unsigned long lastLockoutLogMs     = 0;
 
-void triggerUnlock(const char* source) {
+// Offline-buffered local PIN audit ring buffer
+LocalAuditEvent auditQueue[AUDIT_QUEUE_CAP];
+size_t auditHead  = 0;
+size_t auditCount = 0;
+bool auditFlushBackoff = false;
+unsigned long lastEventFlushTryMs = 0;
+
+const char* COLLECT_HEADERS[] = {"X-Stream", "X-Unlock", "X-Lockdown"};
+const size_t COLLECT_HEADERS_COUNT = sizeof(COLLECT_HEADERS) / sizeof(COLLECT_HEADERS[0]);
+
+// ---------------------------------------------------------------------------
+// Hardware Actuation & Security Helpers
+// ---------------------------------------------------------------------------
+
+bool triggerUnlock(const char* source) {
   if (pulseActive || inCooldown) {
     Serial.printf("[%s] Unlock ignored (busy/cooldown)\n", source);
-    return;
+    return false;
   }
   digitalWrite(MOSFET_PIN, HIGH);
   pulseActive = true;
   pulseStartMs = millis();
   Serial.printf("[%s] UNLOCK TRIGGER ON (%lu ms)\n", source, PULSE_MS);
+  return true;
 }
 
 void updateLockPulse() {
@@ -57,6 +96,70 @@ void updateLockPulse() {
   if (inCooldown && (now - cooldownStartMs >= COOLDOWN_MS)) {
     inCooldown = false;
   }
+}
+
+bool ctEquals(const String& a, const char* b) {
+  if (!b) return false;
+  size_t la = a.length();
+  size_t lb = strlen(b);
+  if (lb == 0 || la > 64) return false;
+
+  size_t maxLen = (la > lb) ? la : lb;
+  volatile uint8_t diff = (la != lb) ? 1 : 0;
+  for (size_t i = 0; i < maxLen; i++) {
+    uint8_t ca = (i < la) ? (uint8_t)a[i] : 0;
+    uint8_t cb = (i < lb) ? (uint8_t)b[i] : 0;
+    diff |= (uint8_t)(ca ^ cb);
+  }
+  return diff == 0;
+}
+
+unsigned long calcPinBackoffMs(uint8_t fails) {
+  if (fails < PIN_MAX_FREE_FAILS) return 0;
+  uint8_t step = fails - PIN_MAX_FREE_FAILS;
+  if (step >= 3) return PIN_MAX_BACKOFF_MS; // 900 s cap
+  unsigned long ms = PIN_BASE_BACKOFF_MS << (step * 2); // 15s, 60s, 240s
+  return (ms > PIN_MAX_BACKOFF_MS) ? PIN_MAX_BACKOFF_MS : ms;
+}
+
+unsigned long remainingLockoutSec() {
+  if (!pinLockoutActive) return 0;
+  unsigned long elapsed = millis() - pinLockoutStartMs;
+  if (elapsed >= pinLockoutDurationMs) {
+    pinLockoutActive = false;
+    return 0;
+  }
+  return (pinLockoutDurationMs - elapsed + 999UL) / 1000UL;
+}
+
+void setCloudLockdown(bool enabled) {
+  if (enabled == cloudLockdown) return;
+  cloudLockdown = enabled;
+  prefs.putBool("lockdown", cloudLockdown);
+  Serial.printf("Admin lockdown state -> %s (persisted to NVS)\n",
+                cloudLockdown ? "ACTIVE" : "INACTIVE");
+}
+
+void persistPinFailCount(uint8_t count) {
+  if (count == pinFailCount) return;
+  pinFailCount = count;
+  prefs.putUChar("pin_fails", pinFailCount);
+}
+
+void queueLocalAuditEvent(const char* eventType, const String& ip) {
+  size_t idx;
+  if (auditCount < AUDIT_QUEUE_CAP) {
+    idx = (auditHead + auditCount) % AUDIT_QUEUE_CAP;
+    auditCount++;
+  } else {
+    // Buffer full: drop oldest entry
+    idx = auditHead;
+    auditHead = (auditHead + 1) % AUDIT_QUEUE_CAP;
+  }
+  auditQueue[idx].eventType = eventType;
+  strncpy(auditQueue[idx].clientIp, ip.c_str(), sizeof(auditQueue[idx].clientIp) - 1);
+  auditQueue[idx].clientIp[sizeof(auditQueue[idx].clientIp) - 1] = '\0';
+  auditQueue[idx].eventMs = millis();
 }
 
 bool isValidNonce(const String& s) {
@@ -114,6 +217,10 @@ String computeHmacSha256Hex(const char* key, const String& msg) {
   hex[64] = '\0';
   return String(hex);
 }
+
+// ---------------------------------------------------------------------------
+// Camera & Clock Sync
+// ---------------------------------------------------------------------------
 
 bool initCamera() {
   camera_config_t config = {};
@@ -234,7 +341,14 @@ bool syncClockNTP(unsigned long waitMs = 4000) {
   return syncClockFromHttpDate();
 }
 
+// ---------------------------------------------------------------------------
+// Cloud Relay Communication
+// ---------------------------------------------------------------------------
+
 void handleCloudHeaders() {
+  if (cloudHttp.hasHeader("X-Lockdown")) {
+    setCloudLockdown(cloudHttp.header("X-Lockdown") == "1");
+  }
   if (cloudHttp.hasHeader("X-Stream")) {
     bool wantStream = (cloudHttp.header("X-Stream") == "1");
     if (wantStream != cloudStreamActive) {
@@ -242,6 +356,7 @@ void handleCloudHeaders() {
       Serial.printf("Cloud stream mode -> %s\n", cloudStreamActive ? "ACTIVE" : "IDLE");
     }
   }
+  // X-Unlock from relay is already RBAC-verified (Admin may still unlock during lockdown)
   if (cloudHttp.hasHeader("X-Unlock") && cloudHttp.header("X-Unlock") == "1") {
     triggerUnlock("CLOUD");
   }
@@ -271,7 +386,7 @@ void pollCloud() {
     return;
   }
 
-  cloudHttp.collectHeaders(COLLECT_HEADERS, 2);
+  cloudHttp.collectHeaders(COLLECT_HEADERS, COLLECT_HEADERS_COUNT);
   cloudHttp.addHeader("X-Device-Token", DEVICE_TOKEN);
   cloudHttp.addHeader("X-RSSI", String(WiFi.RSSI()));
   cloudHttp.addHeader("X-Local-IP", WiFi.localIP().toString());
@@ -304,7 +419,7 @@ void pushCloudFrame() {
   cloudHttp.setConnectTimeout(3500);
   cloudHttp.setTimeout(5000);
   if (cloudHttp.begin(cloudClient, url)) {
-    cloudHttp.collectHeaders(COLLECT_HEADERS, 2);
+    cloudHttp.collectHeaders(COLLECT_HEADERS, COLLECT_HEADERS_COUNT);
     cloudHttp.addHeader("Content-Type", "image/jpeg");
     cloudHttp.addHeader("X-Device-Token", DEVICE_TOKEN);
     cloudHttp.addHeader("X-RSSI", String(WiFi.RSSI()));
@@ -325,8 +440,67 @@ void pushCloudFrame() {
   esp_camera_fb_return(fb);
 }
 
+void flushLocalAuditEvents() {
+  if (auditCount == 0) return;
+
+  unsigned long now = millis();
+  if (auditFlushBackoff && (now - lastEventFlushTryMs < EVENT_FLUSH_RETRY_MS)) {
+    return;
+  }
+  lastEventFlushTryMs = now;
+
+  size_t batchCount = auditCount;
+  String payload;
+  payload.reserve(batchCount * 72 + 16);
+  payload += "{\"events\":[";
+  for (size_t i = 0; i < batchCount; i++) {
+    const LocalAuditEvent& ev = auditQueue[(auditHead + i) % AUDIT_QUEUE_CAP];
+    unsigned long ageSec = (now - ev.eventMs) / 1000UL;
+    if (i > 0) payload += ",";
+    payload += "{\"event\":\"";
+    payload += ev.eventType;
+    payload += "\",\"ip\":\"";
+    payload += ev.clientIp;
+    payload += "\",\"age_s\":";
+    payload += String(ageSec);
+    payload += "}";
+  }
+  payload += "]}";
+
+  String url = String(CLOUD_BASE) + "/api/device/events";
+  cloudHttp.setReuse(true);
+  cloudHttp.setConnectTimeout(3500);
+  cloudHttp.setTimeout(4000);
+  if (!cloudHttp.begin(cloudClient, url)) {
+    auditFlushBackoff = true;
+    noteCloudFailure("Event flush begin", -1);
+    return;
+  }
+
+  cloudHttp.addHeader("Content-Type", "application/json");
+  cloudHttp.addHeader("X-Device-Token", DEVICE_TOKEN);
+
+  int code = cloudHttp.POST(payload);
+  if (code == 200) {
+    consecutiveCloudFails = 0;
+    auditFlushBackoff = false;
+    cloudHttp.getString(); // Drain response cleanly
+    auditHead = (auditHead + batchCount) % AUDIT_QUEUE_CAP;
+    auditCount -= batchCount;
+    Serial.printf("Flushed %u local PIN audit event(s) to relay\n", (unsigned)batchCount);
+  } else {
+    auditFlushBackoff = true;
+    noteCloudFailure("Event flush", code);
+  }
+  cloudHttp.end();
+}
+
+// ---------------------------------------------------------------------------
+// Local LAN HTTP Server (Port 80)
+// ---------------------------------------------------------------------------
+
 void setupLocalServer() {
-  // Cryptographic LAN presence proof for Android app (no Location permission needed)
+  // Cryptographic LAN reachability proof for Android app (no Location permission needed)
   localServer.on("/api/lan-proof", HTTP_GET, []() {
     localServer.sendHeader("Cache-Control", "no-store");
     if (millis() - lastProofMs < 200) {
@@ -353,27 +527,91 @@ void setupLocalServer() {
     localServer.send(200, "application/json", body);
   });
 
-  // Local LAN status & fallback unlock if home internet is down
+  // Local LAN status & diagnostics
   localServer.on("/api/status", HTTP_GET, []() {
     localServer.sendHeader("Cache-Control", "no-store");
     String j = "{\"online\":true,\"camera\":" + String(cameraReady ? "true" : "false") +
                ",\"rssi\":" + String(WiFi.RSSI()) +
                ",\"ip\":\"" + WiFi.localIP().toString() + "\"" +
-               ",\"cloud_stream\":" + String(cloudStreamActive ? "true" : "false") + "}";
+               ",\"cloud_stream\":" + String(cloudStreamActive ? "true" : "false") +
+               ",\"lockdown\":" + String(cloudLockdown ? "true" : "false") +
+               ",\"pin_lockout_s\":" + String(remainingLockoutSec()) +
+               ",\"pending_audit_events\":" + String((unsigned)auditCount) + "}";
     localServer.send(200, "application/json", j);
   });
 
+  // Hardened offline-fallback local PIN unlock (lockdown-aware, rate-limited, audited)
   localServer.on("/api/unlock", HTTP_POST, []() {
-    if (localServer.arg("pin") != String(LOCAL_PIN)) {
-      localServer.send(403, "application/json", "{\"ok\":false,\"error\":\"Invalid PIN\"}");
+    localServer.sendHeader("Cache-Control", "no-store");
+    String clientIp = localServer.client().remoteIP().toString();
+
+    // 1. Respect persisted Admin Emergency Lockdown even when WAN is down
+    if (cloudLockdown) {
+      queueLocalAuditEvent("local_pin_blocked_lockdown", clientIp);
+      localServer.send(403, "application/json",
+                       "{\"ok\":false,\"error\":\"Door is in admin lockdown\"}");
       return;
     }
-    triggerUnlock("LAN");
+
+    // 2. Enforce exponential brute-force lockout
+    unsigned long retrySec = remainingLockoutSec();
+    if (retrySec > 0) {
+      unsigned long now = millis();
+      if (lastLockoutLogMs == 0 || (now - lastLockoutLogMs >= LOCKOUT_LOG_MIN_MS)) {
+        lastLockoutLogMs = now;
+        queueLocalAuditEvent("local_pin_lockout", clientIp);
+      }
+      localServer.sendHeader("Retry-After", String(retrySec));
+      String body = "{\"ok\":false,\"error\":\"Too many failed PIN attempts\",\"retry_after_s\":" +
+                    String(retrySec) + "}";
+      localServer.send(429, "application/json", body);
+      return;
+    }
+
+    // 3. Constant-time PIN verification
+    String providedPin = localServer.arg("pin");
+    if (!ctEquals(providedPin, LOCAL_PIN)) {
+      uint8_t nextFails = (pinFailCount < PIN_FAIL_CAP) ? (pinFailCount + 1) : PIN_FAIL_CAP;
+      persistPinFailCount(nextFails);
+      queueLocalAuditEvent("local_pin_failed", clientIp);
+
+      unsigned long backoffMs = calcPinBackoffMs(pinFailCount);
+      if (backoffMs > 0) {
+        pinLockoutActive = true;
+        pinLockoutStartMs = millis();
+        pinLockoutDurationMs = backoffMs;
+        unsigned long lockSec = (backoffMs + 999UL) / 1000UL;
+        localServer.sendHeader("Retry-After", String(lockSec));
+        String body = "{\"ok\":false,\"error\":\"Invalid PIN — lockout engaged\",\"retry_after_s\":" +
+                      String(lockSec) + "}";
+        localServer.send(401, "application/json", body);
+        return;
+      }
+
+      localServer.send(401, "application/json", "{\"ok\":false,\"error\":\"Invalid PIN\"}");
+      return;
+    }
+
+    // 4. Valid PIN: reset failure counter & enforce hardware cooldown
+    persistPinFailCount(0);
+    pinLockoutActive = false;
+
+    if (!triggerUnlock("LAN")) {
+      localServer.send(429, "application/json",
+                       "{\"ok\":false,\"error\":\"Lock mechanism cycling — retry shortly\"}");
+      return;
+    }
+
+    queueLocalAuditEvent("local_pin_unlock", clientIp);
     localServer.send(200, "application/json", "{\"ok\":true,\"message\":\"Unlocked via LAN\"}");
   });
 
   localServer.begin();
 }
+
+// ---------------------------------------------------------------------------
+// Setup & Main Loop
+// ---------------------------------------------------------------------------
 
 void setup() {
   digitalWrite(MOSFET_PIN, LOW);
@@ -382,6 +620,18 @@ void setup() {
   Serial.begin(115200);
   delay(1500);
   Serial.println("\n=== SmartLock_MB HTTPS Cloud + LAN Proof Firmware ===");
+
+  // 0. Restore NVS-persisted lockdown and PIN lockout state before bringing up LAN server
+  prefs.begin("houndgate", false);
+  cloudLockdown = prefs.getBool("lockdown", false);
+  pinFailCount  = prefs.getUChar("pin_fails", 0);
+  if (pinFailCount >= PIN_MAX_FREE_FAILS) {
+    pinLockoutActive = true;
+    pinLockoutStartMs = millis();
+    pinLockoutDurationMs = calcPinBackoffMs(pinFailCount);
+  }
+  Serial.printf("NVS restored | lockdown=%d | pin_fails=%u\n",
+                cloudLockdown ? 1 : 0, (unsigned)pinFailCount);
 
   // 1. Connect Wi-Fi completely BEFORE initializing camera clock
   WiFi.mode(WIFI_STA);
@@ -452,6 +702,13 @@ void loop() {
     return;
   }
 
+  // Flush any buffered local LAN PIN audit events promptly
+  if (auditCount > 0) {
+    flushLocalAuditEvents();
+    updateLockPulse();
+    localServer.handleClient();
+  }
+
   if (cloudStreamActive && cameraReady) {
     pushCloudFrame();
     updateLockPulse();
@@ -463,5 +720,3 @@ void loop() {
     updateLockPulse();
   }
 }
-
-

@@ -72,7 +72,6 @@ data class AdminUserItem(
 data class GuestPassItem(
     val id: Int,
     val label: String,
-    val codeHint: String,
     val status: String,
     val validFromIso: String,
     val validUntilIso: String,
@@ -452,7 +451,6 @@ class SmartLockApi(private val store: TokenStore) {
                             GuestPassItem(
                                 id = o.optInt("id"),
                                 label = o.optString("label"),
-                                codeHint = o.optString("code_hint"),
                                 status = o.optString("status"),
                                 validFromIso = o.optString("valid_from_iso"),
                                 validUntilIso = o.optString("valid_until_iso"),

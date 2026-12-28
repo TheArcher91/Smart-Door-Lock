@@ -41,6 +41,7 @@ import okhttp3.Call
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import androidx.compose.ui.text.font.FontFamily
 
 private enum class SubScreen { NONE, ACCOUNT, ADMIN }
 
@@ -211,7 +212,7 @@ private fun UnlockTab(vm: HoundGateViewModel) {
                     "REMOTE_TOKEN" -> "Trusted Remote 24h Access (Auto)"
                     "GUEST_PASS" -> "Temporary Guest Pass Active"
                     "DEMO" -> "Reviewer Demo Sandbox"
-                    else -> "Connect to Home Wi-Fi to verify presence"
+                    else -> "Connect to Home Wi-Fi to verify LAN access"
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
@@ -659,7 +660,7 @@ private fun AccountScreen(vm: HoundGateViewModel, onBack: () -> Unit) {
             title = { Text("Delete Account Permanently?") },
             text = {
                 Column {
-                    Text("This removes your account, active tokens, and personal unlock logs.")
+                    Text("This permanently removes your account, credentials, and active tokens. Past door-unlock logs are pseudonymized and retained for physical security.")
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = pw,
@@ -788,11 +789,13 @@ private fun AdminScreen(vm: HoundGateViewModel, onBack: () -> Unit) {
                         Spacer(Modifier.height(4.dp))
                         Text(
                             created.passCode,
-                            style = MaterialTheme.typography.headlineSmall,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.ExtraBold
                         )
+                        Spacer(Modifier.height(4.dp))
                         Text(
-                            "Valid ${created.durationMinutes} min • Max ${created.maxUnlocks} unlocks",
+                            "Shown once — copy and share now. Valid ${created.durationMinutes} min • Max ${created.maxUnlocks} unlocks",
                             style = MaterialTheme.typography.labelSmall
                         )
                         Spacer(Modifier.height(8.dp))
@@ -800,7 +803,7 @@ private fun AdminScreen(vm: HoundGateViewModel, onBack: () -> Unit) {
                             Button(onClick = {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 cm.setPrimaryClip(ClipData.newPlainText("HoundGate Pass", created.passCode))
-                                vm.setBanner("Copied ${created.passCode}")
+                                vm.setBanner("Guest pass code copied to clipboard")
                             }) {
                                 Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
@@ -812,6 +815,7 @@ private fun AdminScreen(vm: HoundGateViewModel, onBack: () -> Unit) {
                 }
                 Spacer(Modifier.height(10.dp))
             }
+
 
             if (section == 0) {
                 LazyColumn(
@@ -897,7 +901,7 @@ private fun AdminScreen(vm: HoundGateViewModel, onBack: () -> Unit) {
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("${gp.label} • ${gp.codeHint}", fontWeight = FontWeight.Bold)
+                                    Text("${gp.label} • #${gp.id}", fontWeight = FontWeight.Bold)
                                     Text(
                                         "Status: ${gp.status.uppercase()} • Unlocks: ${gp.unlocksUsed}/${gp.maxUnlocks}",
                                         style = MaterialTheme.typography.labelSmall,

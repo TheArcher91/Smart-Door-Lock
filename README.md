@@ -28,7 +28,7 @@ Commercial smart locks routinely trade away security for convenience—exposing 
 
 ## System Architecture & Trust Boundaries
 
-HoundGate enforces three explicit trust boundaries: **(1) Pinned-CA Outbound WAN TLS** (zero inbound port forwarding on the home router), **(2) Cryptographic LAN Presence Attestation** (proving physical Wi-Fi proximity without Android Location permissions), and **(3) Galvanic Hardware Isolation** across connector `J1` into the external 12 V door lock PCB.
+HoundGate enforces three explicit trust boundaries: **(1) Pinned-CA Outbound WAN TLS** (zero inbound port forwarding on the home router), **(2) Cryptographic LAN Reachability Attestation** (proving live IP routability to the ESP32-S3 on the home subnet without relying on spoofable Wi-Fi SSIDs or Android Location permissions), and **(3) Galvanic Hardware Isolation** across connector `J1` into the external 12 V door lock PCB.
 
 ```text
 +-----------------------------------+      Boundary 1: WAN (TLS 1.2/1.3)      +------------------------------------+
@@ -61,14 +61,15 @@ HoundGate enforces three explicit trust boundaries: **(1) Pinned-CA Outbound WAN
 
 | Adversary & Attack Vector | Goal of Attack | HoundGate Defensive Mechanism |
 | :--- | :--- | :--- |
-| **Remote / Rogue-AP Proximity Spoofer** | Bypass "must be at home" policy by spoofing the home Wi-Fi SSID on a mobile hotspot or fake AP. | **3-Party PSA HMAC-SHA256 Challenge-Response:** Relay issues a 128-bit CSPRNG nonce (`45 s` TTL, bound to `user_id`); only the real ESP32-S3 on the home LAN can sign it via on-chip PSA Crypto (`psa_mac_compute`). Zero SSID or GPS trust. |
+| **Remote / Rogue-AP SSID Spoofer** | Bypass the "must be on the home network" policy by spoofing the home Wi-Fi SSID on a mobile hotspot or fake AP, or relaying a stale proof. | **3-Party PSA HMAC-SHA256 Challenge-Response:** Relay issues a 128-bit CSPRNG single-use nonce (`5 s` TTL, bound to `user_id`); only the real ESP32-S3 on the home LAN can sign it via on-chip PSA Crypto (`psa_mac_compute`). Proves live home-LAN reachability (defeating SSID spoofing and slow relay attacks) with zero SSID or GPS trust—not physical distance. |
 | **Passive WAN / ISP MITM Attacker** | Intercept unlock commands, hijack device tokens, or spoof the cloud relay to send unauthorized `X-Unlock: 1` headers. | **Outbound-Only Pull + Pinned Root CA:** No home router ports exposed. ESP32 pins `ISRG Root X1` via `setCACert()` (zero `setInsecure()`) with NTP + HTTP `Date` wall-clock sync so X.509 expiry checks always execute. |
 | **Timing Side-Channel / Token Brute-Forcer** | Recover `DEVICE_TOKEN` or forge LAN proofs by measuring byte-wise comparison latency or replaying old challenges. | **Constant-Time Verification + Single-Use Nonces:** All secret and HMAC checks use `hmac.compare_digest()`; nonces are atomically deleted on first verification attempt; LAN proof endpoint is rate-limited on the MCU. |
-| **Database Exfiltration Attacker** | Extract usable credentials, active sessions, or Guest Passes from a stolen `smartlock.db` snapshot. | **Zero Plaintext Secrets at Rest:** Passwords use salted Werkzeug hashes; 30-day session tokens, 24-hour remote tokens, and Guest Pass codes (`SL-XXXX-XXXX`) are stored solely as SHA-256 digests. |
+| **Database Exfiltration Attacker** | Extract usable credentials, active sessions, or Guest Passes from a stolen `smartlock.db` snapshot. | **Insider / Post-Access Log Erasure** | Unlock the door and immediately delete the user account to erase forensic evidence of entry. | **Tamper-Preserving Pseudonymized Audit Logs:** Account deletion (`DELETE /api/auth/account` or `/delete-account`) purges credentials, email, sessions, and remote tokens, but retains `access_logs` entries pseudonymized as `deleted_user_<id>` alongside an `ACCOUNT_DELETED` audit event. |
+| **Zero Plaintext Secrets at Rest:** Passwords use salted Werkzeug hashes; 30-day session tokens, 24-hour remote tokens, and Guest Pass codes (`SL-XXXX-XXXX`) are stored solely as SHA-256 digests. |
 | **Malicious Guest / Compromised User (Privilege & DoS)** | Flood the lock solenoid to overheat/jam hardware, hog camera streams to blind homeowners, or keep access after revocation. | **5-Tier Priority RBAC + Dual-Layer Cooldowns:** Priority preemption (`Admin 100 > Family 70 > Standard 40 > Guest 10 > Demo 0`), per-tier 60 s sliding-window unlock caps, `5.0 s` cloud + firmware mechanical cooldown, 3-viewer cap with eviction, 5 s mid-stream re-auth, and instant Admin Lockdown. |
 | **Privacy / Surveillance Adversary** | Recover historical footage of residents entering/leaving by compromising the cloud VM disk. | **RAM-Only Transient Streaming:** JPEGs are validated for SOI/EOI bounds (`100 B`–`200 KB`), held strictly in a volatile memory buffer (`state["frame"]`), overwritten on every frame, and never written to disk. |
 | **Boot-Glitch / Electrical Transient / Stall Latch** | Trigger an unintended door unlock during power brownout, MCU reset, inductive surge, or mid-stream network hang. | **Fail-Safe Hardware & Preemptive Pulse Guard:** External `10 kΩ` gate pull-down (`R2`) + `LOW`-before-`OUTPUT` boot init, `SMBJ12A` TVS clamping, external `PS817C` galvanic isolation across `J1`, and top-of-loop firmware guard blocking all TLS I/O until the `500 ms` pulse ends. |
-| **App Impersonation / Supply-Chain Tampering** | Trick family members into installing a trojanized APK or intercepting updates. | **Signed Direct Distribution + Limited Distribution Registry:** Dedicated upload keystore registered via public SHA-256 fingerprint on Google's Android Developer Console with per-device cryptographic trust handshakes. |
+| **App Impersonation / Supply-Chain Tampering** | Trick family members into installing a trojanized APK or intercepting updates. | **Signed Direct Distribution + Limited Distribution Registry:** Dedicated upload keystore registered via public SHA-256 fingerprint on Google's Android Developer Console with per-device cryptographic trust handshakes. | | **LAN Attacker Targeting Local Fallback PIN** | Brute-force `POST /api/unlock` on port `80`, bypass an active Admin Lockdown, or unlock offline without leaving an audit trail. | **Constant-Time PIN + Exponential Lockout + NVS Lockdown Sync + Buffered Audit Flush:** ESP32 verifies `LOCAL_PIN` in constant time, enforces NVS-persisted exponential backoff (`15 s → 60 s → 240 s → 900 s` after 3 failures), persists `X-Lockdown` in NVS to block local unlocks even across power cycles while WAN is down, and buffers all local PIN events (unlocks, failures, lockouts, lockdown blocks) for upload via `POST /api/device/events`. |
 
 ---
 
@@ -82,7 +83,7 @@ Android Client                     Cloud Relay (GCP)                      ESP32-
       |                                    |                                       |
       |-- 1. POST /api/lan/challenge ----->|                                       |
       |   (Bearer token)                   |-- Generate 128-bit CSPRNG nonce       |
-      |                                    |-- Bind (nonce, user_id, TTL = 45s)    |
+      |                                    |-- Bind (nonce, user_id, TTL = 5s)     |
       |<-- {nonce, esp_local_ip} ----------|                                       |
       |                                    |                                       |
       |-- 2. GET /api/lan-proof?nonce=<n> ---------------------------------------->|
@@ -160,19 +161,19 @@ Rather than publishing a private home lock controller to the public Play Store, 
 
 ## Cloud Relay & API Surface
 
-Deployed behind Nginx (`TLS 1.2/1.3`, `X-Accel-Buffering: no`, `512k` body cap) using **Gunicorn (`1` worker, `gthread`, `8` threads, `--timeout 0`)** so the in-memory JPEG buffer, `threading.Condition` (`frame_cond`), viewer registry, and prioritized unlock state machine remain lock-consistent without external Redis state.
+Deployed behind Nginx (`TLS 1.2/1.3`, `X-Accel-Buffering: no`, `512k` body cap, `ProxyFix` trusting 1 proxy hop) using **Gunicorn (`1` worker, `gthread`, `8` threads, `--timeout 0`)** so the in-memory JPEG buffer, `threading.Condition` (`frame_cond`), viewer registry, sliding-window auth rate limiters, and prioritized unlock state machine remain lock-consistent without external Redis state.
 
 | Domain | Endpoints | Auth / Access Gate | Function |
 | :--- | :--- | :--- | :--- |
-| **Auth** | `POST /api/auth/register`, `login`, `logout`<br>`GET /api/auth/me`, `DELETE /api/auth/account` | Public / Bearer | Admin-approved account lifecycle & self-service account deletion |
-| **Guest** | `POST /api/guest/redeem` | Pass Code | Exchanges `SL-XXXX-XXXX` for time-boxed `guest_sessions` bearer token |
-| **LAN Proof** | `POST /api/lan/challenge`, `POST /api/lan/verify` | Permanent User | 45 s single-use nonce issuance & constant-time HMAC verification (`5 min` lease) |
+| **Auth** | `POST /api/auth/register`, `login`, `logout`<br>`GET /api/auth/me`, `DELETE /api/auth/account` | Public / Bearer | Constant-time `scrypt` login (dummy-hash timing equalization + IP/user rate limits), account lifecycle & self-service deletion (pseudonymizes audit logs) |
+| **Guest** | `POST /api/guest/redeem` | Pass Code | IP rate-limited redemption of 128-bit Base32 pass codes (HMAC-SHA256 server-peppered, zero hints) for time-boxed `guest_sessions` bearer token |
+| **LAN Proof** | `POST /api/lan/challenge`, `POST /api/lan/verify` | Permanent User | `5 s` single-use nonce issuance & constant-time HMAC verification (`5 min` lease) |
 | **Remote** | `GET /api/remote-token/status`, `POST /api/remote-token/ensure` | Allowlisted User | Silent 24 h rotating remote access token lifecycle |
 | **Control** | `GET /api/status`, `POST /api/unlock` | Approved + Gate | Hardware telemetry (RSSI, latency, viewers) & prioritized unlock dispatch |
 | **Stream** | `GET /stream` | Approved + Gate | RAM-only `multipart/x-mixed-replace` live MJPEG stream (max 3 viewers) |
-| **Audit** | `GET /api/logs?limit=50` | Approved | Full unlock/preemption audit trail (guests strictly isolated to own logs) |
-| **Admin** | `/api/admin/users`, `guest-passes`, `lockdown` | Admin (`100`) | User approval, tier assignment, token revocation, pass issuance, Lockdown |
-| **Device** | `GET /api/device/poll`, `POST /api/device/frame` | `X-Device-Token` | ESP32-S3 heartbeat & JPEG ingest; returns `X-Stream` / `X-Unlock` headers |
+| **Audit** | `GET /api/logs?limit=50` | Approved | Tamper-preserving audit trail covering cloud unlocks, local PIN events, preemptions & account deletions (guests strictly isolated to own logs) |
+| **Admin** | `/api/admin/users`, `guest-passes`, `lockdown` | Admin (`100`) | User approval, tier assignment, token revocation, one-time pass issuance, Lockdown |
+| **Device** | `GET /api/device/poll`, `POST /api/device/frame`<br>`POST /api/device/events` | `X-Device-Token` | ESP32-S3 heartbeat, JPEG ingest & offline local-PIN audit flush; returns `X-Stream` / `X-Unlock` / `X-Lockdown` headers |
 | **Updates** | `GET /api/app-version` | Public | Lightweight JSON metadata driving the Android in-app update banner |
 
 ---
@@ -214,6 +215,9 @@ Because a smart lock controller resides at a physical perimeter, software and tr
 4. **Active On-LAN Cleartext Observation:**
    * *Current Exposure:* `/api/lan-proof` executes over local LAN HTTP (port `80`). While single-use `user_id`-bound nonces block replay and cross-user theft, passive LAN observers can inspect traffic metadata.
    * *Planned Mitigation:* Bind LAN proofs to ephemeral client public keys or serve `/api/lan-proof` over pinned local TLS.
+5. **LAN-Pivot & Low-Latency Relay Attacks (VPN / SSH Tunnel / Compromised LAN Host):**
+   * *Current Exposure:* The `5 s` HMAC challenge-response proves the client can reach the ESP32-S3 over the home subnet—it is **not** a physical distance-bounding protocol. An attacker with a home VPN, SSH tunnel, or compromised host inside the LAN can relay a valid proof in `< 100 ms`.
+   * *Planned Mitigation:* Restrict `SmartLock_MB` to an isolated IoT VLAN with firewall rules blocking VPN/WAN-forwarded subnets from reaching port `80`, and treat true physical proximity as requiring hardware RF Time-of-Flight (e.g., UWB distance bounding).
 
 ---
 

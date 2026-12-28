@@ -144,7 +144,7 @@ fun AuthScreen(vm: HoundGateViewModel) {
                             OutlinedTextField(
                                 value = passCode,
                                 onValueChange = { passCode = it.uppercase() },
-                                label = { Text("Pass Code (e.g. SL-84F2-9A1C)") },
+                                label = { Text("Guest Pass Code (paste SL-... code)") },
                                 leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
@@ -152,7 +152,7 @@ fun AuthScreen(vm: HoundGateViewModel) {
                             Spacer(Modifier.height(20.dp))
                             Button(
                                 onClick = { vm.redeemGuestPass(passCode) },
-                                enabled = !state.busy && passCode.trim().length >= 6,
+                                enabled = !state.busy && passCode.count { it.isLetterOrDigit() } >= 26,
                                 modifier = Modifier.fillMaxWidth().height(50.dp)
                             ) {
                                 if (state.busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
