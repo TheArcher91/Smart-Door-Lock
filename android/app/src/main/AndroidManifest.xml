@@ -23,13 +23,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Deep links for Routines and Assistant intents -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="houndgate" />
-            </intent-filter>
+            <!-- No BROWSABLE deep link here: a web page must never be able to reach the unlock path.
+                 Assistant and launcher shortcuts use explicit intents (see res/xml/shortcuts.xml). -->
 
             <meta-data
                 android:name="android.app.shortcuts"

@@ -25,7 +25,7 @@ This document specifies the verified GPIO assignments, power rails, connector ma
 [SmartLock_MB PCB]                                        │ [External Door Lock PCB]
 ESP32-S3 GPIO4 ──► 330 Ω (R1) ──► Q1 (AO3400A) ──► J1 ────┼──► PS817C Optocoupler ──► 12 V Lock Actuator
                         │                                 │
-                      10 kΩ (R2 to GND)                   │
+                      10 kΩ (R7 to GND)                   │
 ```
 
 | Parameter | Value / Behavior | Security & Reliability Purpose |

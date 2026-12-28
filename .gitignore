@@ -2,6 +2,7 @@
 firmware/**/secrets.h
 
 # Relay runtime state & secrets
+*.db
 relay/*.db
 relay/*.db-wal
 relay/*.db-shm

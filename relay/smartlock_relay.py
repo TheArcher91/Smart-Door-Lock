@@ -1330,6 +1330,14 @@ def api_logs():
                ORDER BY timestamp DESC LIMIT ?""",
             (limit,),
         ).fetchall()
+    elif a["role"] == "guest":
+        # Guests only see their own session's activity, never family unlock history
+        rows = db.execute(
+            """SELECT id, username, action, method, result, detail, timestamp, created_iso
+               FROM access_logs WHERE username = ? AND action = 'UNLOCK'
+               ORDER BY timestamp DESC LIMIT ?""",
+            (a["username"], limit),
+        ).fetchall()
     elif a["role"] == "admin":
         rows = db.execute(
         """SELECT id, username, action, method, result, detail, timestamp, created_iso

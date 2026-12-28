@@ -8,7 +8,7 @@ Core electrical components for the **SmartLock_MB** controller board. Exact pass
 
 | Subsystem | Part / Specification | Key Designators | Role |
 | :--- | :--- | :--- | :--- |
-| **MCU Module** | `ESP32-S3-WROOM-1-N8R8` (8 MB Flash, 8 MB OPI PSRAM) | `U1` | Main controller; executes PSA HMAC-SHA256, pinned-CA TLS 1.3, DVP camera DMA, and actuation timing. |
+| **MCU Module** | `ESP32-S3-WROOM-1-N8R8` (8 MB Flash, 8 MB OPI PSRAM) | `U1` | Main controller; executes PSA HMAC-SHA256, pinned-CA TLS, DVP camera DMA, and actuation timing. |
 | **Camera Sensor** | `OV2640` 2 MP DVP Camera Module | via `J3` | On-demand VGA (`640×480`) JPEG capture into PSRAM. |
 | **Camera Connector** | 24-Pin `0.5 mm` Pitch ZIF Connector (Opposite-Side Contact FFC) | `J3` | Mechanical and electrical interface to `OV2640` ribbon cable. |
 

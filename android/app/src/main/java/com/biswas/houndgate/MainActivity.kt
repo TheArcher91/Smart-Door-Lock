@@ -79,15 +79,14 @@ class MainActivity : ComponentActivity() {
 
         val componentName = launchIntent.component?.className.orEmpty()
         val action = launchIntent.action.orEmpty()
-        val deepHost = launchIntent.data?.host?.lowercase().orEmpty()
         val feature = launchIntent.getStringExtra("feature")?.lowercase().orEmpty()
 
         val voiceAction = when {
             componentName.endsWith("VoiceUnlockAlias") -> PendingVoiceAction.UNLOCK
             action == "com.biswas.houndgate.ACTION_VOICE_UNLOCK" -> PendingVoiceAction.UNLOCK
             action == "com.biswas.houndgate.ACTION_OPEN_LIVE" -> PendingVoiceAction.OPEN_LIVE
-            deepHost == "unlock" || feature.contains("unlock") -> PendingVoiceAction.UNLOCK
-            deepHost == "live" || feature.contains("live") || feature.contains("camera") -> PendingVoiceAction.OPEN_LIVE
+            feature.contains("unlock") -> PendingVoiceAction.UNLOCK
+            feature.contains("live") || feature.contains("camera") -> PendingVoiceAction.OPEN_LIVE
             else -> PendingVoiceAction.NONE
         }
 
