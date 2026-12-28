@@ -1,0 +1,31 @@
+﻿# Firmware secrets
+firmware/**/secrets.h
+
+# Relay runtime state & secrets
+relay/*.db
+relay/*.db-wal
+relay/*.db-shm
+relay/*.env
+relay/app_version.json
+relay/deploy/*.service
+relay/deploy/*.conf
+!relay/deploy/*.example
+__pycache__/
+*.pyc
+.venv/
+
+# Android signing keys, local config & build outputs
+*.jks
+*.keystore
+*.apk
+*.aab
+android/keystore.properties
+android/local.properties
+android/.gradle/
+android/.idea/
+android/build/
+android/app/build/
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db

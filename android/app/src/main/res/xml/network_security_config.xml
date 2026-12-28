@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Enforce HTTPS everywhere by default (all GCP relay traffic) -->
+    <base-config cleartextTrafficPermitted="false" />
+
+    <!-- Allow local-network HTTP strictly for the ESP32-S3 /api/lan-proof handshake -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">192.0.2.10</domain>
+    </domain-config>
+</network-security-config>

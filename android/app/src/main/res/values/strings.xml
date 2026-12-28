@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">HoundGate</string>
+    <string name="voice_unlock_alias_label">Front Door</string>
+    <string name="shortcut_unlock_short">Unlock Door</string>
+    <string name="shortcut_unlock_long">Unlock SmartLock Door</string>
+    <string name="shortcut_live_short">Live Feed</string>
+    <string name="shortcut_live_long">Open Live Door Camera</string>
+</resources>

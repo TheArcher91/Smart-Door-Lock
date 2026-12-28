@@ -1,0 +1,36 @@
+[Unit]
+Description=HoundGate Camera & Smart Lock Cloud Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smartlock
+Group=smartlock
+WorkingDirectory=/opt/smartlock_relay
+EnvironmentFile=/opt/smartlock_relay/deploy/relay.env
+
+# Single worker with gthread is required so in-memory frame buffers,
+# threading.Condition (frame_cond), active_viewers, and unlock slots stay consistent.
+# --timeout 0 prevents Gunicorn from killing long-lived /stream MJPEG generators;
+# dead sockets are reaped within 2s via keep-alive frame yields.
+ExecStart=/opt/smartlock_relay/.venv/bin/gunicorn \
+    --workers 1 \
+    --worker-class gthread \
+    --threads 8 \
+    --timeout 0 \
+    --bind 127.0.0.1:8055 \
+    smartlock_relay:app
+
+Restart=always
+RestartSec=3
+
+# OS-level service hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/smartlock_relay
+
+[Install]
+WantedBy=multi-user.target

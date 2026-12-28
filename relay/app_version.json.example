@@ -1,0 +1,6 @@
+{
+  "version_code": 1,
+  "version_name": "1.0",
+  "notes": "Initial release with LAN HMAC presence proof, 24h remote access, and live MJPEG stream.",
+  "download_url": "https://lock.example.com/downloads/HoundGate-v1.0.apk"
+}
