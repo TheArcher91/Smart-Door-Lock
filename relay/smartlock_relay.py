@@ -1340,17 +1340,17 @@ def api_logs():
         ).fetchall()
     elif a["role"] == "admin":
         rows = db.execute(
-        """SELECT id, username, action, method, result, detail, timestamp, created_iso
-           FROM access_logs WHERE action IN ('UNLOCK', 'ACCOUNT_DELETED') AND method != 'DEMO'
-           ORDER BY timestamp DESC LIMIT ?""",
-        (limit,),
+            """SELECT id, username, action, method, result, detail, timestamp, created_iso
+               FROM access_logs WHERE action IN ('UNLOCK', 'ACCOUNT_DELETED') AND method != 'DEMO'
+               ORDER BY timestamp DESC LIMIT ?""",
+            (limit,),
         ).fetchall()
     else:
         rows = db.execute(
-        """SELECT id, username, action, method, result, detail, timestamp, created_iso
-           FROM access_logs WHERE action = 'UNLOCK' AND method != 'DEMO'
-           ORDER BY timestamp DESC LIMIT ?""",
-        (limit,),
+            """SELECT id, username, action, method, result, detail, timestamp, created_iso
+               FROM access_logs WHERE action = 'UNLOCK' AND method != 'DEMO'
+               ORDER BY timestamp DESC LIMIT ?""",
+            (limit,),
         ).fetchall()
 
 
