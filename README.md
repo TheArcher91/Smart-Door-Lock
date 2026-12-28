@@ -22,6 +22,7 @@ Commercial smart locks routinely trade away security for convenience—exposing 
 7. [Production Security & Reliability Postmortems](#production-security--reliability-postmortems)
 8. [Residual Physical & Silicon Attack Surface (Hardening Roadmap)](#residual-physical--silicon-attack-surface-hardening-roadmap)
 9. [Repository Structure & Deployment](#repository-structure--deployment)
+10. [Hardware Demo](#hardware-demo)
 
 ---
 
@@ -150,7 +151,7 @@ The native **Kotlin / Jetpack Compose** client enforces HTTPS-only WAN traffic v
 
 | Tab 1: Status, Gate & Unlock | Tab 2: Live Camera & Unlock | Tab 3: Audit Logs & Admin Controls |
 | :---: | :---: | :---: |
-| ![Tab 1 Unlock](docs/screenshots/tab1_unlock.png) | ![Tab 2 Live Stream](docs/screenshots/tab2_stream.png) | ![Tab 3 Audit Logs](docs/screenshots/tab3_logs.png) |
+| ![Tab 1 Unlock](docs/screenshots/tab1_unlock.jpeg) | ![Tab 2 Live Stream](docs/screenshots/tab2_stream.jpeg) | ![Tab 3 Audit Logs](docs/screenshots/tab3_logs.jpeg) |
 
 ### Trusted Direct Distribution (No Public Store Exposure)
 Rather than publishing a private home lock controller to the public Play Store, release APKs are signed locally with a dedicated upload keystore and registered via its public **SHA-256 certificate fingerprint** under Google's **Android Developer Console (Limited Distribution)**. Family phones complete a one-time cryptographic device trust handshake, allowing clean direct-APK updates without recurring store fees or 2027 unverified-developer install blocks.
@@ -237,5 +238,20 @@ Because a smart lock controller resides at a physical perimeter, software and tr
 ## License
 
 Released under the MIT License. See [`LICENSE`](LICENSE) for details.
-[Finally, check out live demonstration of door unlocking here](https://youtube.com/shorts/jAjW2_jkb9c?si=gPQvxVIordepWNBB)
+
+
+---
+
+## Hardware Demo
+
+Watch locally hosted portal perform an unlock (Web client → GCP TLS relay → ESP32-S3 `GPIO4` `500 ms` actuation pulse → isolated lock trigger):
+
+<p align="left">
+  <a href="https://www.youtube.com/shorts/jAjW2_jkb9c">
+    <img src="https://img.youtube.com/vi/jAjW2_jkb9c/hqdefault.jpg" alt="Unlock Demo" width="360" />
+  </a>
+</p>
+
+[![Watch on YouTube Shorts](https://img.shields.io/badge/YouTube_Shorts-Watch_Live_Unlock_Demo-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/shorts/jAjW2_jkb9c)
+
 
