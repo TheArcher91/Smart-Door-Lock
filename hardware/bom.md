@@ -19,8 +19,8 @@ Core electrical components for the **SmartLock_MB** controller board. Exact pass
 | Subsystem | Part / Specification | Key Designators | Role |
 | :--- | :--- | :--- | :--- |
 | **Primary Buck Regulator** | `LM2596S-3.3` (Fixed `3.3 V` Step-Down Switching Regulator) | `U3` | Steps `12 V` input rail (`J2`) down to `3.3 V` logic supply. |
-| **Camera Analog LDO** | `2.8 V` Low-Dropout Regulator *(verify exact IC part in schematic)* | `U4` | Low-noise `2.8 V` AVDD rail for `OV2640`. |
-| **Camera Core LDO** | `1.2 V` Low-Dropout Regulator *(verify exact IC part in schematic)* | `U5` | Dedicated `1.2 V` DVDD core rail for `OV2640`. |
+| **Camera Analog LDO** | `XC6206-2.8V` Low-Dropout Regulator *(verify exact IC part in schematic)* | `U4` | Low-noise `2.8 V` AVDD rail for `OV2640`. |
+| **Camera Core LDO** | `XC6206-1.2V` Low-Dropout Regulator *(verify exact IC part in schematic)* | `U5` | Dedicated `1.2 V` DVDD core rail for `OV2640`. |
 | **Surge / ESD Clamping** | `SMBJ12A` Unidirectional TVS Diode | `D3` | Clamps inductive 12 V supply spikes from the motorized door lock. |
 | **Power / Freewheeling Diodes** | `SS54` Schottky Barrier Rectifiers (40 V / 5 A) | `D1, D2, D4` | Buck freewheeling and reverse-polarity / rail isolation. |
 | **Analog Noise Filtering** | Ferrite Bead | `FB1` | Isolates `2.8 V` camera analog rail from digital switching ripple. |
@@ -34,7 +34,7 @@ Core electrical components for the **SmartLock_MB** controller board. Exact pass
 | :--- | :--- | :--- | :--- |
 | **Low-Side MOSFET** | `AO3400A` (N-Channel, Logic-Level SOT-23) | `Q1` | Low-side switch controlled by `3.3 V` `GPIO4`; sinks the external lock PCB's trigger input (onboard `PS817C` optocoupler LED) via `J1`. |
 | **Gate Series Resistor** | `330 Ω` | `R1` | Limits `GPIO4` peak gate charge current into `Q1`. |
-| **Gate Pull-Down Resistor** | `10 kΩ` | `R2` | Forces `Q1` firmly `OFF` during MCU boot, reset, or flash states. |
+| **Gate Pull-Down Resistor** | `10 kΩ` | `R7` | Forces `Q1` firmly `OFF` during MCU boot, reset, or flash states. |
 
 ---
 
